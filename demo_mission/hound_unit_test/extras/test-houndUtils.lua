@@ -132,6 +132,83 @@ do
         lu.assertEquals(captured, "legacyPod")
     end
 
+    function TestHoundUtils:TestWeaponAddFallsBackWhenHandleIsGone()
+        local coa = coalition.side.BLUE
+        local unit = setmetatable({
+            isExist = function() return true end,
+            getCoalition = function() return coa end,
+            getName = function() return "platform" end,
+        }, Unit)
+        local added = {}
+        local hound = setmetatable({
+            settings = {getCoalition = function() return coa end},
+            isRunning = function() return true end,
+            addPlatform = function(_, name) added[#added + 1] = name end,
+        }, HoundElint)
+        local original, autoAdd = HOUND.DB.isValidPlatform, HOUND.AUTO_ADD_PLATFORM_BY_PAYLOAD
+        HOUND.AUTO_ADD_PLATFORM_BY_PAYLOAD = true
+        HOUND.DB.isValidPlatform = function(platform, name)
+            return platform == unit and name == "legacyPod"
+        end
+        local ok, err = pcall(function()
+            hound:onEvent({
+                id = world.event.S_EVENT_WEAPON_ADD,
+                initiator = unit,
+                weapon_name = "legacyPod",
+                weapon = {
+                    isExist = function() return false end,
+                    getTypeName = function() error("destroyed handle") end,
+                },
+            })
+            lu.assertEquals(added, {"platform"})
+        end)
+        HOUND.DB.isValidPlatform, HOUND.AUTO_ADD_PLATFORM_BY_PAYLOAD = original, autoAdd
+        if not ok then error(err, 0) end
+    end
+
+    function TestHoundUtils:TestShotEventContinuesWhenTargetLookupRaises()
+        local group = setmetatable({
+            isExist = function() return true end,
+            getName = function() return "mock group" end,
+        }, Group)
+        local unit = setmetatable({
+            isExist = function() return true end,
+            getCoalition = function() return coalition.side.RED end,
+            hasAttribute = function() return true end,
+            getCategory = function() return Object.Category.UNIT, Unit.Category.GROUND_UNIT end,
+            getGroup = function() return group end,
+            getTypeName = function() return "mock unit" end,
+        }, Unit)
+        local weapon = setmetatable({
+            getDesc = function()
+                return {category = Weapon.Category.MISSILE, guidance = Weapon.GuidanceType.RADAR_ACTIVE}
+            end,
+            getTarget = function() error("target lookup on destroyed handle") end,
+        }, Weapon)
+        local site, sniffed, updated, alerted = {}, {}, {}, {}
+        local hound = setmetatable({
+            settings = {getCoalition = function() return coalition.side.BLUE end},
+            isRunning = function() return true end,
+            contacts = {
+                onLaunchCooldown = function() return false end,
+                Sniff = function(_, name) sniffed[#sniffed + 1] = name end,
+                getSite = function() return site end,
+                ensureSitePrimaryHasPos = function(_, name, position)
+                    lu.assertIsNil(position)
+                    updated[#updated + 1] = name
+                end,
+            },
+            AlertOnLaunch = function(_, source) alerted[#alerted + 1] = source end,
+        }, HoundElint)
+
+        hound:onEvent({id = world.event.S_EVENT_SHOT, initiator = unit, weapon = weapon})
+        lu.assertEquals(sniffed, {"mock group"})
+        lu.assertEquals(updated, {"mock group"})
+        lu.assertEquals(#alerted, 1)
+        lu.assertIsTrue(alerted[1] == group)
+        lu.assertIsNumber(site.last_launch_processed)
+    end
+
     function TestHoundUtils:TestMarkerCreate()
         local marker = HOUND.Utils.Marker.create()
         lu.assertIsTable(marker)
@@ -1189,6 +1266,96 @@ do
         lu.assertItemsEquals(HOUND.Utils.Elint.getRwrContacts(platform),{})
     end
 
+    function TestHoundUtils:TestGetRwrContactsFiltersMixedDescriptors()
+        local function target(name, side, transmitting)
+            return setmetatable({
+                isExist = function() return true end,
+                getName = function() return name end,
+                getCoalition = function() return side end,
+                getRadar = function() return transmitting end,
+            }, Unit)
+        end
+        local blue, red = coalition.side.BLUE, coalition.side.RED
+        local controller = {
+            getDetectedTargets = function(_, detection)
+                lu.assertEquals(detection, Controller.Detection.RWR)
+                return {
+                    [2] = {object = target("hostile", red, true)},
+                    [4] = {object = target("friendly", blue, true)},
+                    [6] = {object = target("silent", red, false)},
+                    [8] = {object = setmetatable({isExist = function() return true end}, StaticObject)},
+                    [10] = {object = deadHandle(Unit, {"getRadar", "getCoalition"})},
+                    [12] = {visible = false},
+                }
+            end,
+        }
+        local platform = setmetatable({
+            isExist = function() return true end,
+            hasSensors = function() return true end,
+            getCoalition = function() return blue end,
+            getController = function() return controller end,
+        }, Unit)
+        lu.assertEquals(HOUND.Utils.Elint.getRwrContacts(platform), {"hostile"})
+        controller = nil
+        lu.assertEquals(HOUND.Utils.Elint.getRwrContacts(platform), {})
+    end
+
+    function TestHoundUtils:TestDumpIntelBriefContainsCloseErrors()
+        local originalIo, originalLfs, originalNet = _G.io, _G.lfs, _G.net
+        local warn = HOUND.Logger.warn
+        local hound = setmetatable({
+            contacts = {
+                listAllSitesByRange = function()
+                    return {{
+                        getId = function() return 7 end,
+                        generateIntelBrief = function() return {"report row"} end,
+                    }}
+                end,
+            },
+        }, HoundElint)
+        local ok, err = pcall(function()
+            _G.lfs = {writedir = function() return "virtual/" end}
+            _G.net = {lua2json = function() return "encoded report" end}
+            for _, format in ipairs({"csv", "json"}) do
+                for _, failWrite in ipairs({false, true}) do
+                    local closes, warnings, payload = 0, {}, nil
+                    HOUND.Logger.warn = function(message) warnings[#warnings + 1] = message end
+                    _G.io = {open = function()
+                        return {
+                            write = function(_, data)
+                                -- CSV writes the header before the protected body.
+                                if data:match("^SiteId,") then return end
+                                payload = data
+                                if failWrite then error("report write failed") end
+                            end,
+                            flush = function() end,
+                            close = function()
+                                closes = closes + 1
+                                error("export close failed")
+                            end,
+                        }
+                    end}
+                    hound:dumpIntelBrief("test." .. format, format)
+                    lu.assertEquals(closes, 1)
+                    if format == "json" then
+                        lu.assertEquals(payload, "encoded report")
+                    else
+                        lu.assertStrContains(payload, "report row,")
+                    end
+                    if failWrite then
+                        lu.assertEquals(#warnings, 1)
+                        lu.assertStrContains(warnings[1], "report write failed")
+                    else
+                        lu.assertEquals(#warnings, 0)
+                    end
+                end
+            end
+        end)
+        _G.io, _G.lfs, _G.net = originalIo, originalLfs, originalNet
+        HOUND.Logger.warn = warn
+        if not ok then error(err, 0) end
+    end
+
     function TestHoundUtils:TestDcsGetGroupNamesNoPrefix()
         local groups = HOUND.Utils.Dcs.getGroupNames()
         lu.assertIsTable(groups)
@@ -1598,6 +1765,43 @@ do
         end)
         HOUND.DB.HumanUnits.byName[coa] = savedByName
         HOUND.DB.HumanUnits.byGid[coa] = savedByGid
+        if not ok then error(err, 0) end
+    end
+
+    function TestHoundUtils:TestPopulateRadioMenuPrunesStalePlayers()
+        local coa = coalition.side.NEUTRAL
+        local db = HOUND.DB.HumanUnits
+        local byName, byGid = db.byName[coa], db.byGid[coa]
+        local update = HOUND.DB.updateHumanDb
+        local stale = {unitName = "stale", groupId = 4242, lastSeen = timer.getAbsTime() - 400}
+        local fresh = {unitName = "fresh", groupId = 4242, lastSeen = timer.getAbsTime()}
+        local populated = 0
+        local hound = setmetatable({
+            isRunning = function() return true end,
+            contacts = {countContacts = function() return 0 end},
+            settings = {
+                getCoalition = function() return coa end,
+                resetSectorPages = function() end,
+            },
+            getSectors = function()
+                return {{populateRadioMenu = function() populated = populated + 1 end}}
+            end,
+        }, HoundElint)
+        db.byName[coa] = {stale = stale}
+        db.byGid[coa] = {[4242] = {stale = stale}}
+        HOUND.DB.updateHumanDb = function(side)
+            lu.assertEquals(side, coa)
+            db.byName[coa].fresh = fresh
+            db.byGid[coa][4242].fresh = fresh
+        end
+        local ok, err = pcall(function()
+            hound:populateRadioMenu()
+            lu.assertEquals(populated, 1)
+            lu.assertEquals(db.byName[coa], {fresh = fresh})
+            lu.assertEquals(db.byGid[coa], {[4242] = {fresh = fresh}})
+        end)
+        db.byName[coa], db.byGid[coa] = byName, byGid
+        HOUND.DB.updateHumanDb = update
         if not ok then error(err, 0) end
     end
 

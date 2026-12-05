@@ -531,6 +531,34 @@ do
         lu.assertIsTrue(c:isInSector("default"))
     end
 
+    function TestHoundContactEmitter:TestCalculatePolyUsesTerrainHeightForEachVertex()
+        local loToLl, llToMgrs, getHeight = coord.LOtoLL, coord.LLtoMGRS, land.getHeight
+        local getMagVar = HOUND.Utils.getMagVar
+        local calls = 0
+        local ref = {x = 100, y = 500, z = 200}
+        coord.LOtoLL = function(point)
+            lu.assertEquals(point.y, ref.y)
+            calls = calls + 1
+            return 0, 0
+        end
+        coord.LLtoMGRS = function() return {Easting = 10, Northing = 20} end
+        local function height(point) return point.x + 2 * point.y end
+        land.getHeight = height
+        HOUND.Utils.getMagVar = function() return 0 end
+        local ok, err = pcall(function()
+            local vertices = HOUND.Contact.Emitter.calculatePoly({major = 80, minor = 40, az = 0}, 4, ref)
+            lu.assertEquals(calls, 4)
+            lu.assertEquals(#vertices, 4)
+            for _, vertex in ipairs(vertices) do
+                lu.assertAlmostEquals(vertex.y, height({x = vertex.x, y = vertex.z}), 1e-9)
+            end
+            lu.assertEquals(ref.y, 500)
+        end)
+        coord.LOtoLL, coord.LLtoMGRS, land.getHeight = loToLl, llToMgrs, getHeight
+        HOUND.Utils.getMagVar = getMagVar
+        if not ok then error(err, 0) end
+    end
+
     function TestHoundContactEmitter:TestRemoveMarkers()
         local c = HOUND.Contact.Emitter:New(self.tor,coalition.side.BLUE)
         c:removeMarkers()

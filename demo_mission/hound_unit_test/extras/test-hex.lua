@@ -344,6 +344,48 @@ do
         end)
     end
 
+    function TestHoundHex:TestZoneDistanceHandlesConcaveNotchAndRepeatedVertex()
+        local polygon = HOUND.Utils.Polygon
+        -- An L-shaped zone with a repeated closing vertex (a zero-length edge).
+        local xs = {0, 10, 10, 4, 4, 0, 0}
+        local zs = {0, 0, 4, 4, 10, 10, 0}
+        local inside, distance = polygon.zoneDistance(2, 7, xs, zs, #xs)
+        lu.assertTrue(inside)
+        lu.assertEquals(distance, 0)
+
+        inside, distance = polygon.zoneDistance(7, 8, xs, zs, #xs)
+        lu.assertFalse(inside)
+        lu.assertEquals(distance, 3)
+
+        inside, distance = polygon.zoneDistance(13, 14, xs, zs, #xs)
+        lu.assertFalse(inside)
+        lu.assertAlmostEquals(distance, math.sqrt(97), 1e-9)
+    end
+
+    function TestHoundHex:TestThreatOnSectorIncludesExactRangeBoundary()
+        local hex, polygon = HOUND.Mist.hex, HOUND.Utils.Polygon
+        local savedRadius, savedUseHexGrid = hex.getRadius(), HOUND.useHexGrid
+        restoreAfter(function()
+            hex.setRadius(savedRadius)
+            HOUND.useHexGrid = savedUseHexGrid
+        end, function()
+            hex.setRadius(1000)
+            HOUND.useHexGrid = true
+            local zone = {
+                {x = 4000, y = -2000}, {x = 8000, y = -2000},
+                {x = 8000, y = 2000}, {x = 4000, y = 2000},
+            }
+            local point = {x = 0, y = 0, z = 0}
+            local cache, poly = {}, zonePolyOf(zone)
+            -- Cell center is 4000 m from the zone. The hex adds a 1000 m margin.
+            for _, case in ipairs({{2999, false}, {3000, true}, {2999, false}}) do
+                local inside, threat = polygon.threatOnSector(zone, point, case[1], nil, cache, poly)
+                lu.assertFalse(inside)
+                lu.assertEquals(threat, case[2])
+            end
+        end)
+    end
+
     function TestHoundHex:TestThreatOnSectorOriginMembership()
         local hex = HOUND.Mist.hex
         local savedRadius = hex.getRadius()
