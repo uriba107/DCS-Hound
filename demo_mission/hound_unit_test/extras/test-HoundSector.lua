@@ -722,6 +722,99 @@ do
         end)
     end
 
+    function TestHoundSector:TestMembershipCoalescesRefreshesAndResnapshots()
+        local scheduler = HOUND.Coroutine
+        local add, isRunning = scheduler.add, scheduler.isRunning
+        local scheduleFunction = timer.scheduleFunction
+        restoreAfter(function()
+            scheduler.add, scheduler.isRunning = add, isRunning
+            timer.scheduleFunction = scheduleFunction
+        end, function()
+            local job, jobName, followUp
+            local jobs, schedules = 0, 0
+            scheduler.add = function(fn, opts)
+                jobs = jobs + 1
+                job, jobName = coroutine.create(fn), opts.name
+            end
+            scheduler.isRunning = function(name)
+                return job ~= nil and name == jobName and coroutine.status(job) ~= "dead"
+            end
+            timer.scheduleFunction = function(fn)
+                schedules = schedules + 1
+                followUp = fn
+            end
+
+            local contacts, sites = {first = "first"}, {}
+            local seen, siteUpdates = {}, 0
+            local sector = {
+                getPriority = function() return 1 end,
+                updateSectorMembership = function(_, contact) seen[#seen + 1] = contact end,
+            }
+            local hound = setmetatable({
+                getId = function() return 987005 end,
+                getSectors = function() return {sector} end,
+                contacts = {
+                    listAllContacts = function() return contacts end,
+                    listAllSites = function() return sites end,
+                },
+            }, HoundElint)
+            local function step()
+                local ok, err = coroutine.resume(job)
+                lu.assertIsTrue(ok, tostring(err))
+            end
+
+            hound:updateSectorMembership()
+            step() -- first snapshot has been processed through the only sector
+            contacts.first, contacts.late = nil, "late"
+            sites.late = {updateSector = function() siteUpdates = siteUpdates + 1 end}
+            hound:updateSectorMembership()
+            hound:updateSectorMembership()
+            lu.assertEquals(jobs, 1)
+            lu.assertEquals(schedules, 0)
+            step()
+            lu.assertEquals(seen, {"first"})
+            lu.assertEquals(siteUpdates, 0)
+            lu.assertEquals(coroutine.status(job), "dead")
+            lu.assertEquals(schedules, 1)
+
+            followUp()
+            lu.assertEquals(jobs, 2)
+            step()
+            step()
+            lu.assertEquals(seen, {"first", "late"})
+            lu.assertEquals(siteUpdates, 1)
+            lu.assertEquals(schedules, 1)
+        end)
+    end
+
+    function TestHoundSector:TestElintRefreshesMembershipOnlyAfterZoneIsApplied()
+        local zoneUtils = HOUND.Utils.Zone
+        local getDrawnZone, getGroupRoute = zoneUtils.getDrawnZone, zoneUtils.getGroupRoute
+        local zone = zoneSquare()
+        self.sector.name = "named"
+        local refreshes = 0
+        local hound = setmetatable({
+            sectors = {named = self.sector},
+            updateSectorMembership = function()
+                refreshes = refreshes + 1
+                lu.assertEquals(self.sector:getZone(), zone)
+                lu.assertNotNil(self.sector:getCenter())
+            end,
+        }, HoundElint)
+        restoreAfter(function()
+            zoneUtils.getDrawnZone, zoneUtils.getGroupRoute = getDrawnZone, getGroupRoute
+        end, function()
+            zoneUtils.getDrawnZone = function() return nil end
+            zoneUtils.getGroupRoute = function(name) if name == "route" then return zone end end
+            hound:setZone("named", "route")
+            lu.assertEquals(refreshes, 1)
+            hound:setZone("named", "missing")
+            hound:setZone("unknown", "route")
+            lu.assertEquals(refreshes, 1)
+            lu.assertEquals(self.sector:getZone(), zone)
+        end)
+    end
+
     function TestHoundSector:TestRemoveZonePurgesZone()
         self.sector.name = "saipan"
         self.sector:setZone(zoneSquare())

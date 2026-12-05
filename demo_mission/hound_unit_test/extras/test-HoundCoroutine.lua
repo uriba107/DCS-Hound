@@ -171,6 +171,31 @@ do
         lu.assertIsTrue(ran)
     end
 
+    function TestHoundCoroutine:TestPumpCustomIntervalAppliesAfterFirstSlice()
+        local getTime = timer.getTime
+        local now, slices = 1000, 0
+        timer.getTime = function() return now end
+        local ok, err = pcall(function()
+            HOUND.Coroutine.add(function()
+                slices = slices + 1
+                coroutine.yield()
+                slices = slices + 1
+            end, {interval = 5})
+
+            HOUND.Coroutine._pump()
+            lu.assertEquals(slices, 1)
+            now = 1004
+            HOUND.Coroutine._pump()
+            lu.assertEquals(slices, 1)
+            now = 1005
+            HOUND.Coroutine._pump()
+            lu.assertEquals(slices, 2)
+            lu.assertEquals(HOUND.Coroutine.count(), 0)
+        end)
+        timer.getTime = getTime
+        if not ok then error(err, 0) end
+    end
+
     function TestHoundCoroutine:TestPumpShutdownThenAddDefers()
         -- shutdown during a tick marks records dead; a record added afterwards joins
         -- the list for a later tick and must not arm a second scheduling loop
